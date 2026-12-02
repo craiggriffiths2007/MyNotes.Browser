@@ -26,11 +26,11 @@ window.myNotes = (() => {
             client.requestAccessToken({prompt:"select_account"});
         });
     }
-    async function request(path) {
+    async function request(path, method = "GET") {
         if (!token || Date.now() >= expires - 30000) throw new Error("Google session expired. Connect again.");
         const current = generation;
         const response = await fetch("https://www.googleapis.com/drive/v3/" + path, {
-            headers: {Authorization: "Bearer " + token}, cache:"no-store", redirect:"error"
+            method, headers: {Authorization: "Bearer " + token}, cache:"no-store", redirect:"error"
         });
         if (current !== generation) throw new Error("Session changed.");
         if (!response.ok) throw new Error("Google Drive request failed (HTTP " + response.status + ").");
@@ -119,7 +119,7 @@ window.myNotes = (() => {
     }
     async function downloadDrawing(json,name) { saveBlob(await drawingBlob(json),name); }
     // Uncompressed ZIP: no external dependency or upload of private media.
-    async function zip(entries,name) {
+    async function zip(entries,name,session=generation) {
         const parts=[], directory=[]; let offset=0, directorySize=0;
         const encoder=new TextEncoder();
         const table=Array.from({length:256},(_,n)=>{for(let i=0;i<8;i++)n=(n&1)?(0xedb88320^(n>>>1)):(n>>>1);return n>>>0;});
@@ -139,6 +139,7 @@ window.myNotes = (() => {
         if(offset+directorySize+22>0xffffffff)throw new Error("ZIP exceeds 4 GB.");
         const end=new Uint8Array(22), e=new DataView(end.buffer);
         e.setUint32(0,0x06054b50,true);e.setUint16(8,entries.length,true);e.setUint16(10,entries.length,true);e.setUint32(12,directorySize,true);e.setUint32(16,offset,true);
+        if(session !== generation) throw new Error("Session changed.");
         saveBlob(new Blob([...parts,...directory,end],{type:"application/zip"}),name);
     }
     async function downloadArchive(entries,name) {
@@ -156,5 +157,50 @@ window.myNotes = (() => {
         for(let i=0;i<drawings.length;i++)items.push({name:"drawing-"+(i+1)+".png",blob:await drawingBlob(drawings[i])});
         await zip(items,"drawings.zip");
     }
-    return {downloadDrawing,downloadAllDrawings,downloadArchive,connect,disconnect,account,list,read,attachment,download,exportText,clearMedia,renderReport,renderDrawing,print:()=>window.print()};
+    async function completeBackup() {
+        const session=generation;
+        const files=await list();
+        const items=[], manifest=[];
+        let total=0;
+        const limit=512*1024*1024;
+        if(files.length>65534)throw new Error("Too many files for a single ZIP.");
+        if(files.reduce((n,f)=>n+Number(f.size||0),0)>limit)
+            throw new Error("This backup exceeds the browser's 512 MiB export limit.");
+        for(const file of files) {
+            if(session!==generation)throw new Error("Session changed.");
+            const blob=await (await request("files/"+encodeURIComponent(file.id)+"?alt=media")).blob();
+            total+=blob.size;
+            if(total>limit)throw new Error("This backup exceeds the browser's 512 MiB export limit.");
+            const safe=String(file.name).replace(/[^A-Za-z0-9._-]/g,"_").slice(0,180);
+            const name="files/"+String(file.id).replace(/[^A-Za-z0-9_-]/g,"_")+"/"+(safe==="."||safe===".."||!safe?"data":safe);
+            items.push({name,blob});
+            manifest.push({id:file.id,name:file.name,archivePath:name,size:blob.size});
+        }
+        items.push({name:"manifest.json",blob:new Blob([JSON.stringify({format:"MyNotes Google Drive export",exportedUtc:new Date().toISOString(),files:manifest},null,2)],{type:"application/json"})});
+        await zip(items,"MyNotes-Google-Drive-"+new Date().toISOString().slice(0,10)+".zip",session);
+    }
+    async function clearStorage(expectedAccount, expectedIds) {
+        const session = generation;
+        const user = await account();
+        if (session !== generation || user.permissionId !== expectedAccount)
+            throw new Error("Google account changed. Reconnect and try again.");
+        const current = await list();
+        const ids = new Set(expectedIds);
+        if (current.length !== ids.size || current.some(f => !ids.has(f.id)))
+            throw new Error("Cloud storage changed. Refresh and confirm again.");
+        let deleted = 0;
+        for (const file of current) {
+            if (session !== generation) throw new Error("Session changed.");
+            try {
+                await request("files/" + encodeURIComponent(file.id), "DELETE");
+                deleted++;
+            } catch (error) {
+                throw new Error("Deleted " + deleted + " of " + current.length + " files. " + error.message);
+            }
+        }
+        if (session !== generation) throw new Error("Session changed.");
+        const remaining = await list();
+        return {deleted, remaining:remaining.length};
+    }
+    return {clearStorage,completeBackup,downloadDrawing,downloadAllDrawings,downloadArchive,connect,disconnect,account,list,read,attachment,download,exportText,clearMedia,renderReport,renderDrawing,print:()=>window.print()};
 })();
