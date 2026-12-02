@@ -2,8 +2,9 @@
 window.myNotes = (() => {
     let token = null, expires = 0, generation = 0;
     const urls = new Set();
+    const attachmentBlobs = new Map();
     const clientId = "326295053707-f40ph6e40br34gg6lmjrodghfsb80piv.apps.googleusercontent.com";
-    function clearMedia() { for (const url of urls) URL.revokeObjectURL(url); urls.clear(); }
+    function clearMedia() { for (const url of urls) URL.revokeObjectURL(url); urls.clear(); attachmentBlobs.clear(); }
     function disconnect() { generation++; token = null; expires = 0; clearMedia(); }
     function connect() {
         disconnect();
@@ -57,7 +58,8 @@ window.myNotes = (() => {
         if(digest !== hash.toLowerCase()) throw new Error("Attachment integrity check failed.");
         const mime = {".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".mp4":"video/mp4",".mov":"video/quicktime",".3gp":"video/3gpp"}[extension];
         if(!mime) throw new Error("Unsupported attachment.");
-        const url = URL.createObjectURL(new Blob([bytes],{type:mime})); urls.add(url); return url;
+        const blob = new Blob([bytes],{type:mime});
+        const url = URL.createObjectURL(blob); urls.add(url); attachmentBlobs.set(url,blob); return url;
     }
     function download(url, name) {
         if(!urls.has(url)) return;
@@ -107,5 +109,52 @@ window.myNotes = (() => {
             if(points.length===1){c.arc(x(p),y(p),c.lineWidth/2,0,Math.PI*2);c.fill();}else c.stroke();
         }
     }
-    return {connect,disconnect,account,list,read,attachment,download,exportText,clearMedia,renderReport,renderDrawing,print:()=>window.print()};
+    function saveBlob(blob,name) {
+        const url=URL.createObjectURL(blob); urls.add(url); download(url,name);
+        setTimeout(()=>{URL.revokeObjectURL(url);urls.delete(url);},60000);
+    }
+    function drawingBlob(json) {
+        const canvas=document.createElement("canvas"); renderDrawing(canvas,json);
+        return new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error("Drawing export failed.")),"image/png"));
+    }
+    async function downloadDrawing(json,name) { saveBlob(await drawingBlob(json),name); }
+    // Uncompressed ZIP: no external dependency or upload of private media.
+    async function zip(entries,name) {
+        const parts=[], directory=[]; let offset=0, directorySize=0;
+        const encoder=new TextEncoder();
+        const table=Array.from({length:256},(_,n)=>{for(let i=0;i<8;i++)n=(n&1)?(0xedb88320^(n>>>1)):(n>>>1);return n>>>0;});
+        if(entries.length>65535)throw new Error("Too many files for ZIP export.");
+        for(const entry of entries) {
+            const data=new Uint8Array(await entry.blob.arrayBuffer()), filename=encoder.encode(entry.name);
+            if(offset+data.length+filename.length+30>0xffffffff)throw new Error("ZIP exceeds 4 GB.");
+            let crc=0xffffffff; for(const b of data)crc=table[(crc^b)&255]^(crc>>>8);crc=(crc^0xffffffff)>>>0;
+            const local=new Uint8Array(30+filename.length), l=new DataView(local.buffer);
+            l.setUint32(0,0x04034b50,true);l.setUint16(4,20,true);l.setUint16(6,0x800,true);
+            l.setUint16(12,33,true);l.setUint32(14,crc,true);l.setUint32(18,data.length,true);l.setUint32(22,data.length,true);l.setUint16(26,filename.length,true);local.set(filename,30);
+            const central=new Uint8Array(46+filename.length), c=new DataView(central.buffer);
+            c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x800,true);
+            c.setUint16(14,33,true);c.setUint32(16,crc,true);c.setUint32(20,data.length,true);c.setUint32(24,data.length,true);c.setUint16(28,filename.length,true);c.setUint32(42,offset,true);central.set(filename,46);
+            parts.push(local,data);directory.push(central);offset+=local.length+data.length;directorySize+=central.length;
+        }
+        if(offset+directorySize+22>0xffffffff)throw new Error("ZIP exceeds 4 GB.");
+        const end=new Uint8Array(22), e=new DataView(end.buffer);
+        e.setUint32(0,0x06054b50,true);e.setUint16(8,entries.length,true);e.setUint16(10,entries.length,true);e.setUint32(12,directorySize,true);e.setUint32(16,offset,true);
+        saveBlob(new Blob([...parts,...directory,end],{type:"application/zip"}),name);
+    }
+    async function downloadArchive(entries,name) {
+        const items=[];
+        for(const entry of entries) {
+            if(!urls.has(entry.url))throw new Error("Attachment unavailable.");
+            const blob=attachmentBlobs.get(entry.url);
+            if(!blob)throw new Error("Attachment unavailable.");
+            items.push({name:entry.name,blob});
+        }
+        await zip(items,name);
+    }
+    async function downloadAllDrawings(drawings) {
+        const items=[];
+        for(let i=0;i<drawings.length;i++)items.push({name:"drawing-"+(i+1)+".png",blob:await drawingBlob(drawings[i])});
+        await zip(items,"drawings.zip");
+    }
+    return {downloadDrawing,downloadAllDrawings,downloadArchive,connect,disconnect,account,list,read,attachment,download,exportText,clearMedia,renderReport,renderDrawing,print:()=>window.print()};
 })();
